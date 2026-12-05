@@ -70,7 +70,7 @@ class RetrieverTests(unittest.TestCase):
         )
         self.assertTrue(hasattr(retriever, "retrieve"))
 
-    def test_retrieve_returns_scored_chunks(self):
+    def test_retrieve_returns_scored_chunks_session_scoped(self):
         store = FakeVectorStore(
             results=[
                 SearchResult(chunk=_chunk("alpha"), score=0.9),
