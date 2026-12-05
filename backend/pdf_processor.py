@@ -13,6 +13,8 @@ import io
 import pymupdf
 import pdfplumber
 
+import logging
+
 
 @dataclass
 class ChunkMetadata:
@@ -122,11 +124,11 @@ class PyMuPDFPDFProcessor:
             List of Chunk objects with text and metadata.
         """
         chunks: List[Chunk] = []
-        for chunk in self.process_streaming(file_bytes, chunk_metadata):
+        for chunk in self.process_streaming(file_bytes, chunk_metadata, chunker= FixedSizeChunker):
             chunks.append(chunk)
         return chunks
 
-    def process_streaming(self, file_bytes: bytes, chunk_metadata: ChunkMetadata) -> Generator[Chunk, None, None]:
+    def process_streaming(self, file_bytes: bytes, chunk_metadata: ChunkMetadata, chunker: FixedSizeChunker) -> Generator[Chunk, None, None]:
         """Extract text and tables from PDF bytes page-by-page (streaming).
 
         This method yields chunks incrementally without loading the entire
@@ -140,11 +142,12 @@ class PyMuPDFPDFProcessor:
             Chunk objects with text and metadata, one at a time.
         """
         doc = pymupdf.open(stream=file_bytes, filetype="pdf")
-        chunk_metadata.filename = chunk_metadata.filename or "example.pdf"
+        chunk_metadata.filename
         chunk_index = 0
 
-        for page_num in range(len(doc)):
-            page = doc.load_page(page_num)
+        with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+            for page_num in range(len(doc)):
+                page = doc.load_page(page_num)
 
             # Extract text
             text = page.get_text("text", sort=True) or ""
@@ -161,9 +164,9 @@ class PyMuPDFPDFProcessor:
                                 markdown = table_to_markdown(table)
                                 if markdown:
                                     table_markdown_parts.append(markdown)
-            except Exception:
+            except (pdfplumber.PDFError, Exception) as e:
                 # pdfplumber may fail on some PDFs; continue with text-only
-                pass
+                logging.warning(f"Table extraction failed: {e}")
 
             # Merge text + tables, preserving page order
             if table_markdown_parts:
@@ -175,12 +178,11 @@ class PyMuPDFPDFProcessor:
                 chunk_index=chunk_index,
             )
 
-            page_chunks = FixedSizeChunker().chunk(text, ChunkMetadata(
+            page_chunks = self.chunker.chunk(text, ChunkMetadata(
                 filename=metadata.filename,
                 page=page_num + 1,
                 chunk_index=chunk_index,
             ))
-            chunk_index += 1
             for chunk in page_chunks:
                 yield chunk
 
@@ -208,13 +210,14 @@ def table_to_markdown(table: List[List[str]]) -> str:
     n_cols = max(len(row) for row in filtered)
     for row in filtered:
         while len(row) < n_cols:
+            row = list(row)
             row.append("")
 
     lines: List[str] = []
     # Header row
     header = " | ".join(cell.replace("|", "\\|") if cell else "" for cell in filtered[0])
     lines.append(f"| {header} |")
-    lines.append("| " + " | ".join("---" for _ in filtered[0]) + " |")
+    lines.append("| " + " | ".join("---" for _ in range(n_cols)) + " |")
 
     # Data rows
     for row in filtered[1:]:
@@ -224,8 +227,7 @@ def table_to_markdown(table: List[List[str]]) -> str:
     return "\n".join(lines)
 
 
-def process_pdf(file_bytes: bytes, chunk_metadata: ChunkMetadata, processor: PDFProcessor | None = None,
-                chunker: FixedSizeChunker | None = None) -> List[Chunk]:
+def process_pdf(file_bytes: bytes, chunk_metadata: ChunkMetadata, processor: PDFProcessor | None = None, chunker: FixedSizeChunker | None = None) -> List[Chunk]:
     """Convenience function to process a PDF and return chunks.
 
     Args:
@@ -237,21 +239,14 @@ def process_pdf(file_bytes: bytes, chunk_metadata: ChunkMetadata, processor: PDF
         List of Chunk objects.
     """
     processor = processor or PyMuPDFPDFProcessor()
-    chunk_metadata = chunk_metadata or ChunkMetadata(filename="")
+    chunk_metadata = chunk_metadata or ChunkMetadata(filename="", page=1, chunk_index=0)
     chunker = chunker or FixedSizeChunker()
 
     chunks = processor.process(file_bytes, chunk_metadata)
 
     # Ensure all chunks have proper filename metadata
     # (will be set by the caller/upload handler)
-    for chunk in chunks:
-        if chunk.metadata.filename == "":
-            chunk.metadata = ChunkMetadata(
-                filename="",
-                page=chunk.metadata.page,
-                chunk_index=chunk.metadata.chunk_index,
-            )
-
+    
     return chunks
 
 
