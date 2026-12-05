@@ -21,7 +21,7 @@ class VectorStoreTests(unittest.TestCase):
         import vector_store as vs_mod
         vs_mod._vector_store = None
 
-    def test_vector_store_protocol_methods_exist(self):
+    def test_vector_store_protocol_methods_exist_session_scoped(self):
         store = FallbackVectorStore()
         self.assertTrue(hasattr(store, "add"))
         self.assertTrue(hasattr(store, "search"))
@@ -53,7 +53,7 @@ class VectorStoreTests(unittest.TestCase):
         results = store.search([0.1] * 384, k=5)
         self.assertEqual(len(results), 0)
 
-    def test_fallback_delete_collection(self):
+    def test_vector_store_health_check(self):
         store = FallbackVectorStore()
         metadata = ChunkMetadata(filename="test.pdf", page=1, chunk_index=0)
         chunks = [Chunk(text="Test", metadata=metadata)]

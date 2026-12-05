@@ -1,60 +1,146 @@
 """Context Builder for Documind.
 
-Assembles retrieved chunks into a token-budgeted prompt context.
+Assembles retrieved chunks into a token-budgeted prompt context with citation
+markers ``[source: filename p.X]``. Prioritizes higher-score chunks and truncates
+lowest-score chunks first when the token budget is exceeded.
 """
+
 from __future__ import annotations
 
 import logging
-import tiktoken
-from dataclasses import dataclass
-from typing import List
+import math
+from dataclasses import dataclass, field
+from typing import List, Protocol, runtime_checkable
 
 from retriever import RetrievedChunk
-from pdf_processor import ChunkMetadata
 
 logger = logging.getLogger(__name__)
 
+try:  # tiktoken is optional; fall back to a character-based estimate
+    import tiktoken
+
+    _ENCODER = tiktoken.get_encoding("cl100k_base")
+
+
+    def count_tokens(text: str) -> int:
+        return len(_ENCODER.encode(text))
+
+except Exception:  # pragma: no cover - fallback path
+    def count_tokens(text: str) -> int:
+        # Conservative estimate: ~4 characters per token
+        return max(1, math.ceil(len(text) / 4))
+
+
+DEFAULT_TOKEN_BUDGET = 3000
+
+
+@dataclass
+class Citation:
+    """A reference to a source chunk used in the context."""
+
+    filename: str
+    page: int
+    snippet: str
+
+
 @dataclass
 class PromptContext:
-    """The assembled context for the LLM prompt."""
-    text: str
-    citations: List[str]
+    """The assembled prompt context for the LLM.
+
+    Attributes:
+        context: Formatted context string with citation markers.
+        citations: List of citations referenced in the context.
+        total_tokens: Estimated token count of the context string.
+    """
+
+    context: str
+    citations: List[Citation]
     total_tokens: int
 
-class ContextBuilder:
-    def __init__(self, model_name: str = "cl100k_base"):
-        self.encoder = tiktoken.get_encoding(model_name)
 
-    def build(self, chunks: List[RetrievedChunk], token_budget: int) -> PromptContext:
-        """Assembles chunks into context, truncating to fit token_budget."""
-        # Sort chunks by score descending
-        sorted_chunks = sorted(chunks, key=lambda c: c.score, reverse=True)
+@runtime_checkable
+class ContextBuilder(Protocol):
+    """Protocol for context assembly services."""
 
-        assembled_text = ""
-        citations = []
-        token_count = 0
-        truncated = False
+    def build(self, chunks: List[RetrievedChunk], token_budget: int = DEFAULT_TOKEN_BUDGET) -> PromptContext:
+        """Build a token-budgeted context from retrieved chunks."""
+        ...
 
-        for chunk in sorted_chunks:
-            # Format: [source: filename p.X] chunk_text
-            citation = f"[source: {chunk.metadata.filename} p.{chunk.metadata.page}]"
-            formatted_chunk = f"{citation}\n{chunk.text}\n\n"
 
-            chunk_tokens = self.encoder.encode(formatted_chunk)
+class SimpleContextBuilder:
+    """Default implementation of :class:`ContextBuilder`.
 
-            if token_count + len(chunk_tokens) > token_budget:
-                truncated = True
+    Orders chunks by relevance score (highest first), prepends each with a
+    citation marker, and truncates lowest-score chunks first until the total
+    token count fits within ``token_budget``.
+    """
+
+    def __init__(self, token_budget: int = DEFAULT_TOKEN_BUDGET) -> None:
+        self.token_budget = token_budget
+
+    def build(
+        self, chunks: List[RetrievedChunk], token_budget: int | None = None
+    ) -> PromptContext:
+        """Build a token-budgeted context from retrieved chunks.
+
+        Args:
+            chunks: Retrieved chunks ordered by relevance.
+            token_budget: Maximum tokens for the context (uses configured
+                default if None).
+
+        Returns:
+            A :class:`PromptContext` containing the formatted context string,
+            citation list, and estimated token count.
+        """
+        budget = token_budget if token_budget is not None else self.token_budget
+        if budget < 1:
+            budget = 1
+
+        ordered = sorted(chunks, key=lambda c: c.score, reverse=True)
+
+        included: List[RetrievedChunk] = []
+        citations: List[Citation] = []
+        parts: List[str] = []
+        total_tokens = 0
+
+        for chunk in ordered:
+            snippet = chunk.text[:80]
+            citation = Citation(
+                filename=chunk.metadata.filename,
+                page=chunk.metadata.page,
+                snippet=snippet,
+            )
+            block = f"[source: {chunk.metadata.filename} p.{chunk.metadata.page}]\n{chunk.text}\n\n"
+            block_tokens = count_tokens(block)
+
+            if total_tokens + block_tokens > budget:
+                # Truncate lowest-score chunks first; stop when budget exhausted.
                 break
 
-            assembled_text += formatted_chunk
+            included.append(chunk)
             citations.append(citation)
-            token_count += len(chunk_tokens)
+            parts.append(block)
+            total_tokens += block_tokens
 
-        if truncated:
-            logger.warning(f"Context truncated: exceeded budget of {token_budget} tokens")
+        context = "".join(parts).strip()
+        if context:
+            total_tokens = count_tokens(context)
 
-        return PromptContext(
-            text=assembled_text.strip(),
-            citations=citations,
-            total_tokens=token_count
-        )
+        if not included and chunks:
+            logger.warning(
+                "Context truncated: even the top-scoring chunk exceeds the token "
+                "budget of %d tokens.", budget
+            )
+
+        return PromptContext(context=context, citations=citations, total_tokens=total_tokens)
+
+
+_builder: ContextBuilder | None = None
+
+
+def get_context_builder() -> ContextBuilder:
+    """Return a cached context builder instance."""
+    global _builder
+    if _builder is None:
+        _builder = SimpleContextBuilder()
+    return _builder

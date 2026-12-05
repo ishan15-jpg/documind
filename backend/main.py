@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-import uuid
-from typing import Dict, Any
+from typing import Dict, Any, List
 
-from fastapi import BackgroundTasks, FastAPI, UploadFile, File, HTTPException
-from pydantic_settings import BaseSettings
+from fastapi import BackgroundTasks, FastAPI, HTTPException, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from pydantic_settings import BaseSettings, SettingsConfig
 
-import pdf_processor
-import vector_store
-from embedder import get_embedder
+from chat_orchestrator import get_chat_orchestrator
+from retriever import RetrievedChunk
+from vector_store import create_session_vector_store
 
 
 class Settings(BaseSettings):
-    model_config = {"env_file": ".env", "env_prefix": ""}
+    model_config = SettingsConfig(env_file=".env", env_prefix="")
     ollama_base_url: str = "http://localhost:11434"
     embedding_model: str = "all-MiniLM-L6-v2"
 
@@ -23,31 +24,16 @@ settings = Settings()
 
 app = FastAPI(title="Documind API")
 
-# In-memory processing status tracker. Keyed by session_id.
-session_status: Dict[str, Dict[str, Any]] = {}
-
-MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
-ALLOWED_CONTENT_TYPES = ("application/pdf", "application/x-pdf")
+# In-memory registry of session vector stores (one per session).
+_session_stores: Dict[str, Any] = {}
 
 
-def _process_pdf_background(session_id: str, file_bytes: bytes, filename: str) -> None:
-    """Background task: extract chunks, embed them, and store in ChromaDB."""
-    session_status[session_id] = {"status": "processing", "chunk_count": 0}
-    try:
-        metadata = pdf_processor.ChunkMetadata(filename=filename, page=1, chunk_index=0)
-        chunks = pdf_processor.process_pdf(file_bytes, metadata)
-
-        embedder = get_embedder()
-        vectors = embedder.embed([chunk.text for chunk in chunks]) if chunks else []
-        store = vector_store.create_session_vector_store(session_id)
-        store.add(chunks, vectors)
-
-        session_status[session_id] = {
-            "status": "ready",
-            "chunk_count": len(chunks),
-        }
-    except Exception as exc:  # noqa: BLE001
-        session_status[session_id] = {"status": "failed", "error": str(exc)}
+def _get_session_store(session_id: str) -> Any:
+    store = _session_stores.get(session_id)
+    if store is None:
+        store = create_session_vector_store(session_id)
+        _session_stores[session_id] = store
+    return store
 
 
 @app.get("/")
@@ -62,48 +48,88 @@ async def health():
 
 @app.get("/health/vector-store")
 async def vector_store_health():
-    store = vector_store.get_vector_store()
+    from vector_store import get_vector_store
+
+    store = get_vector_store()
     healthy = store.health_check()
     return {"status": "ok" if healthy else "degraded", "vector_store": "connected" if healthy else "fallback"}
 
 
+class ChatRequest(BaseModel):
+    session_id: str
+    message: str
+
+
 @app.post("/api/upload")
-async def upload_pdf(background_tasks: BackgroundTasks, file: UploadFile = File(...)):
-    """Accept a PDF upload, create a session, and process it in the background."""
-    if file.content_type not in ALLOWED_CONTENT_TYPES:
-        raise HTTPException(status_code=400, detail="Only PDF files are accepted")
+async def upload_pdf(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    session_id: str = Form(default=""),
+):
+    """Upload and process a PDF for a session.
 
-    contents = await file.read()
-    if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=400, detail="File exceeds 50 MB size limit")
+    Returns a session_id and processes the PDF (extract → chunk → embed → store)
+    as a background task.
+    """
+    import uuid
+    import io
+    from pdf_processor import process_pdf, ChunkMetadata
+    from embedder import get_embedder
 
-    session_id = uuid.uuid4().hex
-    vector_store.create_session_vector_store(session_id)
+    if not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported")
 
-    session_status[session_id] = {"status": "queued", "chunk_count": 0}
-    background_tasks.add_task(_process_pdf_background, session_id, contents, file.filename or "upload.pdf")
+    sid = session_id.strip() or uuid.uuid4().hex[:8]
+    store = _get_session_store(sid)
+
+    file_bytes = await file.read()
+
+    def _process() -> None:
+        metadata = ChunkMetadata(filename=file.filename, page=1, chunk_index=0)
+        chunks = process_pdf(file_bytes, metadata)
+        if not chunks:
+            return
+        embedder = get_embedder()
+        embeddings = embedder.embed([c.text for c in chunks])
+        store.add(chunks, embeddings)
+
+    background_tasks.add_task(_process)
 
     return {
-        "session_id": session_id,
-        "filename": file.filename or "upload.pdf",
-        "chunk_count": 0,
-        "status": "ready",
+        "session_id": sid,
+        "filename": file.filename,
+        "status": "processing",
     }
 
 
-@app.get("/api/session/{session_id}/status")
-async def session_status_endpoint(session_id: str):
-    """Return the processing status for a session."""
-    status = session_status.get(session_id)
-    if status is None:
-        raise HTTPException(status_code=404, detail="Session not found")
-    return status
+@app.post("/api/chat")
+async def chat(request: ChatRequest):
+    """Stream a RAG chat response as Server-Sent Events.
+
+    Emits events of type ``chunk``, ``citations``, ``done``, ``error``.
+    """
+    orchestrator = get_chat_orchestrator()
+
+    async def event_stream():
+        async for event in orchestrator.chat(request.session_id, request.message):
+            yield event.to_sse()
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
 @app.delete("/api/session/{session_id}")
 async def delete_session(session_id: str):
-    """Delete a session and its vector store collection."""
-    store = vector_store.create_session_vector_store(session_id)
-    store.delete_collection()
-    session_status.pop(session_id, None)
+    """Delete a session's vector store collection and release it from memory."""
+    store = _session_stores.pop(session_id, None)
+    if store is not None:
+        try:
+            store.delete_collection()
+        except Exception:  # noqa: BLE001
+            pass
     return {"success": True}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8000)
