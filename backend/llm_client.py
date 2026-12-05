@@ -80,7 +80,8 @@ class OllamaClient:
             "stream": True,
         }
 
-        async with await self._get_client().stream("POST", "/api/chat", json=payload) as response:
+        client = self._get_client()
+        async with client.stream("POST", "/api/chat", json=payload) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line:

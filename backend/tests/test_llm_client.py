@@ -45,16 +45,17 @@ class LLMClientTests(unittest.TestCase):
 
     def test_model_parameter_passed_to_request(self):
         mock_response = AsyncMock()
-        mock_response.aiter_lines = AsyncMock(return_value=iter([
+        mock_response.aiter_lines = MagicMock(return_value=AsyncMock())
+        mock_response.aiter_lines.return_value.__aiter__.return_value = [
             json.dumps({"message": {"content": "hello"}, "done": False}),
             json.dumps({"message": {"content": " world"}, "done": True}),
-        ]))
+        ]
         mock_response.raise_for_status = MagicMock()
 
         mock_stream_cm = make_async_context_manager(mock_response)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -78,17 +79,18 @@ class LLMClientTests(unittest.TestCase):
 
     def test_streaming_parses_sse_chunks(self):
         mock_response = AsyncMock()
-        mock_response.aiter_lines = AsyncMock(return_value=iter([
+        mock_response.aiter_lines = MagicMock(return_value=AsyncMock())
+        mock_response.aiter_lines.return_value.__aiter__.return_value = [
             json.dumps({"message": {"content": "chunk1"}, "done": False}),
             json.dumps({"message": {"content": "chunk2"}, "done": False}),
             json.dumps({"message": {"content": "chunk3"}, "done": True}),
-        ]))
+        ]
         mock_response.raise_for_status = MagicMock()
 
         mock_stream_cm = make_async_context_manager(mock_response)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -107,18 +109,19 @@ class LLMClientTests(unittest.TestCase):
 
     def test_streaming_handles_empty_lines(self):
         mock_response = AsyncMock()
-        mock_response.aiter_lines = AsyncMock(return_value=iter([
+        mock_response.aiter_lines = MagicMock(return_value=AsyncMock())
+        mock_response.aiter_lines.return_value.__aiter__.return_value = [
             "",
             json.dumps({"message": {"content": "hello"}, "done": False}),
             "",
             json.dumps({"message": {"content": "world"}, "done": True}),
-        ]))
+        ]
         mock_response.raise_for_status = MagicMock()
 
         mock_stream_cm = make_async_context_manager(mock_response)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -137,16 +140,17 @@ class LLMClientTests(unittest.TestCase):
 
     def test_streaming_handles_malformed_json(self):
         mock_response = AsyncMock()
-        mock_response.aiter_lines = AsyncMock(return_value=iter([
+        mock_response.aiter_lines = MagicMock(return_value=AsyncMock())
+        mock_response.aiter_lines.return_value.__aiter__.return_value = [
             "not valid json",
             json.dumps({"message": {"content": "hello"}, "done": True}),
-        ]))
+        ]
         mock_response.raise_for_status = MagicMock()
 
         mock_stream_cm = make_async_context_manager(mock_response)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -164,12 +168,12 @@ class LLMClientTests(unittest.TestCase):
         self.assertEqual(chunks, ["hello"])
 
     def test_connection_error_raises(self):
-        mock_stream_cm = AsyncMock()
+        mock_stream_cm = MagicMock()
         mock_stream_cm.__aenter__ = AsyncMock(side_effect=httpx.ConnectError("Connection refused"))
         mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -196,8 +200,8 @@ class LLMClientTests(unittest.TestCase):
 
         mock_stream_cm = make_async_context_manager(mock_response)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
@@ -215,12 +219,12 @@ class LLMClientTests(unittest.TestCase):
         self.assertTrue(result)
 
     def test_timeout_raises(self):
-        mock_stream_cm = AsyncMock()
+        mock_stream_cm = MagicMock()
         mock_stream_cm.__aenter__ = AsyncMock(side_effect=httpx.TimeoutException("Request timeout"))
         mock_stream_cm.__aexit__ = AsyncMock(return_value=None)
 
-        mock_client = AsyncMock()
-        mock_client.stream = AsyncMock(return_value=mock_stream_cm)
+        mock_client = MagicMock()
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
 
         client = OllamaClient(client=mock_client)
 
