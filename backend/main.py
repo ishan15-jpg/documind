@@ -19,3 +19,10 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+@app.get("/health/vector-store")
+async def vector_store_health():
+    from vector_store import get_vector_store
+    store = get_vector_store()
+    healthy = store.health_check()
+    return {"status": "ok" if healthy else "degraded", "vector_store": "connected" if healthy else "fallback"}
